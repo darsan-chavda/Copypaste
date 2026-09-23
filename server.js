@@ -6,6 +6,8 @@ const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
 const TTL_MS = 15 * 60 * 1000;
 const CODE_LENGTH = 4;
 const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_REQUEST_BYTES = 15 * 1024 * 1024;
 
 const store = new Map();
 
@@ -58,7 +60,15 @@ function jsonResponse(res, status, payload) {
 function parseJsonBody(req) {
   return new Promise((resolve, reject) => {
     let body = '';
+    let size = 0;
     req.on('data', (chunk) => { body += chunk.toString(); });
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_REQUEST_BYTES) {
+        reject(new Error('Request body is too large.'));
+        req.destroy();
+      }
+    });
     req.on('end', () => {
       try {
         resolve(body ? JSON.parse(body) : {});
@@ -95,28 +105,55 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    const text = item.text;
     if (item.burn) {
       store.delete(code);
     }
 
-    jsonResponse(res, 200, { text });
+    if (item.kind === 'file') {
+      jsonResponse(res, 200, {
+        kind: 'file',
+        name: item.name,
+        mime: item.mime,
+        data: item.data,
+      });
+    } else {
+      jsonResponse(res, 200, { kind: 'text', text: item.text });
+    }
     return;
   }
 
   if (req.method === 'POST' && pathname === '/api/paste') {
     try {
       const body = await parseJsonBody(req);
-      const text = String(body.text || '').trim();
       const burn = Boolean(body.burn);
-      if (!text) {
-        jsonResponse(res, 400, { error: 'Paste text is required.' });
-        return;
+      let item;
+
+      if (body.kind === 'file') {
+        const name = String(body.name || '').trim().slice(0, 160);
+        const mime = String(body.mime || '').toLowerCase();
+        const data = String(body.data || '');
+        const match = data.match(/^data:(image\/[\w.+-]+|video\/[\w.+-]+);base64,([a-z0-9+/=]+)$/i);
+        if (!name || !mime || !match || match[1].toLowerCase() !== mime) {
+          jsonResponse(res, 400, { error: 'A valid image or video file is required.' });
+          return;
+        }
+        const bytes = Buffer.from(match[2], 'base64').length;
+        if (bytes > MAX_FILE_BYTES) {
+          jsonResponse(res, 413, { error: 'Files must be 10 MB or smaller.' });
+          return;
+        }
+        item = { kind: 'file', name, mime, data, burn };
+      } else {
+        const text = String(body.text || '').trim();
+        if (!text) {
+          jsonResponse(res, 400, { error: 'Paste text is required.' });
+          return;
+        }
+        item = { kind: 'text', text, burn };
       }
       const code = generateUniqueCode();
       store.set(code, {
-        text,
-        burn,
+        ...item,
         expiresAt: Date.now() + TTL_MS,
       });
       jsonResponse(res, 200, { code, ttlMinutes: 15 });

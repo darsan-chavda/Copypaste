@@ -58,6 +58,27 @@
     padding: 14px; font: 13px/1.5 var(--mono); outline: none;
   }
   textarea:focus, input:focus { border-color: var(--accent); }
+  .send-mode { display: flex; gap: 8px; margin-bottom: 12px; }
+  .mode-btn {
+    padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--panel2); color: var(--dim); font: 600 12px var(--mono); cursor: pointer;
+  }
+  .mode-btn.on { border-color: var(--accent); color: var(--accent); }
+  .file-picker {
+    display: none; border: 1px dashed var(--border); border-radius: 10px;
+    padding: 34px 16px; text-align: center; color: var(--dim); cursor: pointer;
+  }
+  .file-picker.visible { display: block; }
+  .file-picker strong { display: block; color: var(--ink); margin-bottom: 6px; }
+  .file-picker small { font-size: 11px; }
+  #file-in { display: none; }
+  .file-preview { display: none; margin-top: 16px; text-align: center; }
+  .file-preview.visible { display: block; }
+  .file-preview img, .file-preview video {
+    display: block; max-width: 100%; max-height: 360px; margin: 0 auto 10px;
+    border-radius: 10px; background: #000;
+  }
+  .file-name { color: var(--dim); font-size: 12px; word-break: break-word; }
   .row { display: flex; gap: 10px; margin-top: 14px; align-items: center; flex-wrap: wrap; }
   label.opt { color: var(--dim); font-size: 12px; display: flex; gap: 6px; align-items: center; cursor: pointer; }
   .btn {
@@ -120,7 +141,20 @@
 
 <!-- SEND -->
 <div class="card" id="pane-send">
+  <div class="send-mode">
+    <button class="mode-btn on" id="text-mode-btn" type="button">Text</button>
+    <button class="mode-btn" id="file-mode-btn" type="button">Photo / video</button>
+  </div>
   <textarea id="text-in" placeholder="Paste your code here..." spellcheck="false"></textarea>
+  <label class="file-picker" id="file-picker" for="file-in">
+    <strong>Choose a photo or video</strong>
+    <small>JPG, JPEG, PNG, GIF, WEBP, MP4 and other browser-supported formats · max 10 MB</small>
+  </label>
+  <input id="file-in" type="file" accept="image/*,video/*">
+  <div class="file-preview" id="file-preview">
+    <div id="file-preview-media"></div>
+    <div class="file-name" id="file-name"></div>
+  </div>
   <div class="row">
     <label class="opt"><input type="checkbox" id="burn" checked> burn after first read</label>
     <button class="btn" id="send-btn">Get code</button>
@@ -144,6 +178,11 @@
   </div>
   <div class="msg" id="recv-msg"></div>
   <pre id="out"></pre>
+  <div class="file-preview" id="received-file">
+    <div id="received-file-media"></div>
+    <div class="file-name" id="received-file-name"></div>
+    <a class="btn" id="download-file" style="display:inline-block;margin-top:10px;text-decoration:none" download>Download file</a>
+  </div>
   <div class="row copybar" id="copybar">
     <button class="btn" id="copy-btn" style="margin-left:0">Copy all</button>
   </div>
@@ -193,24 +232,54 @@
   }
 
   // send
+  let sendMode = "text";
+  let selectedFile = null;
+  function setSendMode(mode) {
+    sendMode = mode;
+    $("text-in").style.display = mode === "text" ? "" : "none";
+    $("file-picker").classList.toggle("visible", mode === "file");
+    $("text-mode-btn").classList.toggle("on", mode === "text");
+    $("file-mode-btn").classList.toggle("on", mode === "file");
+  }
+  $("text-mode-btn").onclick = () => setSendMode("text");
+  $("file-mode-btn").onclick = () => setSendMode("file");
+  $("file-in").onchange = () => {
+    selectedFile = $("file-in").files[0] || null;
+    $("file-preview-media").replaceChildren();
+    $("file-preview").classList.toggle("visible", Boolean(selectedFile));
+    if (!selectedFile) return;
+    $("file-name").textContent = selectedFile.name + " (" + (selectedFile.size / 1024 / 1024).toFixed(2) + " MB)";
+    const url = URL.createObjectURL(selectedFile);
+    const preview = document.createElement(selectedFile.type.startsWith("video/") ? "video" : "img");
+    preview.src = url;
+    if (preview.tagName === "VIDEO") preview.controls = true;
+    $("file-preview-media").appendChild(preview);
+  };
+
   $("send-btn").onclick = async () => {
     const text = $("text-in").value;
     setMsg($("send-msg"), "");
     $("send-result").style.display = "none";
-    if (!text.trim()) return setMsg($("send-msg"), "Paste something first.", "err");
+    if (sendMode === "text" && !text.trim()) return setMsg($("send-msg"), "Paste something first.", "err");
+    if (sendMode === "file" && !selectedFile) return setMsg($("send-msg"), "Choose a photo or video first.", "err");
+    if (selectedFile && selectedFile.size > 10 * 1024 * 1024) return setMsg($("send-msg"), "Files must be 10 MB or smaller.", "err");
     $("send-btn").disabled = true;
     try {
+      const payload = sendMode === "file"
+        ? { kind: "file", name: selectedFile.name, mime: selectedFile.type, data: await readFile(selectedFile), burn: $("burn").checked }
+        : { kind: "text", text, burn: $("burn").checked };
       const r = await fetch("/api/paste", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, burn: $("burn").checked }),
+        body: JSON.stringify(payload),
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || "Failed.");
       $("bigcode").textContent = d.code;
       $("ttl-hint").textContent =
         "type this on the other pc \u00b7 expires in " + d.ttlMinutes + " min" +
-        ($("burn").checked ? " or after first read" : "");
+        ($("burn").checked ? " or after first read" : "") +
+        (sendMode === "file" ? " · file ready to download" : "");
       $("send-result").style.display = "block";
     } catch (e) {
       setMsg($("send-msg"), e.message, "err");
@@ -219,21 +288,42 @@
     }
   };
 
+  function readFile(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error("Could not read that file."));
+      reader.readAsDataURL(file);
+    });
+  }
+
   // receive
   async function fetchPaste() {
     const code = $("code-in").value.trim().toUpperCase();
     setMsg($("recv-msg"), "");
     $("out").style.display = "none";
     $("copybar").style.display = "none";
+    $("received-file").classList.remove("visible");
     if (code.length !== 4) return setMsg($("recv-msg"), "Enter the 4-character code.", "err");
     $("recv-btn").disabled = true;
     try {
       const r = await fetch("/api/paste?code=" + encodeURIComponent(code));
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || "Failed.");
-      $("out").textContent = d.text;
-      $("out").style.display = "block";
-      $("copybar").style.display = "flex";
+      if (d.kind === "file") {
+        const media = document.createElement(d.mime.startsWith("video/") ? "video" : "img");
+        media.src = d.data;
+        if (media.tagName === "VIDEO") media.controls = true;
+        $("received-file-media").replaceChildren(media);
+        $("received-file-name").textContent = d.name;
+        $("download-file").href = d.data;
+        $("download-file").download = d.name;
+        $("received-file").classList.add("visible");
+      } else {
+        $("out").textContent = d.text;
+        $("out").style.display = "block";
+        $("copybar").style.display = "flex";
+      }
       setMsg($("recv-msg"), "Got it. This code is now dead.", "ok");
     } catch (e) {
       setMsg($("recv-msg"), e.message, "err");
